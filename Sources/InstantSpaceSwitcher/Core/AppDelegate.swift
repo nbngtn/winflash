@@ -49,6 +49,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     AppSpaceFollower.shared.applyOnLaunch()
+    iss_set_app_switcher_commit_callback {
+      MainActor.assumeIsolated {
+        AppSpaceFollower.shared.handleSwitcherCommit()
+      }
+    }
 
     iss_set_switch_callback { newSpaceIndex in
       DispatchQueue.main.async {

@@ -81,6 +81,12 @@ static double gestureSpeed = 2000.0;
 
 static ISSSwitchCallback switchCallback = NULL;
 
+// Cmd-Tab app switcher tracking
+static ISSAppSwitcherCommitCallback appSwitcherCommitCallback = NULL;
+static bool appSwitcherActive = false;
+static const int64_t kKeyCodeTab = 48;
+static const int64_t kKeyCodeEscape = 53;
+
 // Predictions dictionary: DisplayID (CFStringRef) -> Index (CFNumberRef)
 static CFMutableDictionaryRef predictionsDict = NULL;
 
@@ -187,6 +193,26 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         (eventType == kCGSEventDockControl || eventType == kCGSEventGesture)) {
         syntheticEventsToPassThrough--;
         return event;
+    }
+
+    // Follow the Cmd-Tab switcher: Cmd+Tab opens it, releasing Cmd commits the
+    // selection. Report the commit while the switcher is still on screen, before
+    // the Dock activates the app, so the Space can change without waiting.
+    if (appSwitcherCommitCallback &&
+        (type == kCGEventKeyDown || type == kCGEventFlagsChanged)) {
+        CGEventFlags flags = CGEventGetFlags(event);
+        bool commandDown = (flags & kCGEventFlagMaskCommand) != 0;
+        if (type == kCGEventKeyDown) {
+            int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            if (commandDown && keyCode == kKeyCodeTab) {
+                appSwitcherActive = true;
+            } else if (keyCode == kKeyCodeEscape) {
+                appSwitcherActive = false;
+            }
+        } else if (appSwitcherActive && !commandDown) {
+            appSwitcherActive = false;
+            appSwitcherCommitCallback();
+        }
     }
 
     if (!swipeOverrideEnabled) return event;
@@ -696,6 +722,7 @@ bool iss_init(void) {
     }
 
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp)
+        | CGEventMaskBit(kCGEventFlagsChanged)
         | (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
     globalTap = CGEventTapCreate(
         kCGSessionEventTap,
@@ -1179,6 +1206,11 @@ void iss_reset_predictions(void) {
     if (predictionsDict) {
         CFDictionaryRemoveAllValues(predictionsDict);
     }
+}
+
+void iss_set_app_switcher_commit_callback(ISSAppSwitcherCommitCallback callback) {
+    appSwitcherCommitCallback = callback;
+    appSwitcherActive = false;
 }
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {

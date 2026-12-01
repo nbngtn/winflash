@@ -140,6 +140,18 @@ typedef enum {
 ISSAppSpaceResult iss_switch_to_app_space(pid_t pid);
 
 /**
+ * @brief Callback invoked when the Cmd-Tab app switcher commits (Cmd released
+ * after Cmd+Tab). Called synchronously from the event tap on the main thread,
+ * while the switcher is still on screen and before the Dock activates the app.
+ */
+typedef void (*ISSAppSwitcherCommitCallback)(void);
+
+/**
+ * @brief Registers the Cmd-Tab commit callback, or NULL to stop tracking.
+ */
+void iss_set_app_switcher_commit_callback(ISSAppSwitcherCommitCallback callback);
+
+/**
  * @brief Returns true while instant-switch gestures posted by ISS are still settling.
  */
 bool iss_is_switch_in_flight(void);

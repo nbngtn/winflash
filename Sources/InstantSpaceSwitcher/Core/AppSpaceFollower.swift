@@ -87,9 +87,26 @@ final class AppSpaceFollower {
     lastSpaceChange = Date()
   }
 
+  /// Called from the event tap the moment Cmd is released in the Cmd-Tab
+  /// switcher, before the Dock activates the picked app. Reading the selection
+  /// from the Dock and switching right away removes the wait for the
+  /// activation notification.
+  func handleSwitcherCommit() {
+    guard isEnabled else { return }
+    let started = DispatchTime.now()
+    guard let app = DockAppSwitcher.selectedApplication() else {
+      NSLog("ISS follow: Cmd-Tab selection not readable, waiting for activation")
+      return
+    }
+    follow(app, via: "Cmd-Tab", started: started)
+  }
+
   func handleActivation(of app: NSRunningApplication) {
     guard isEnabled else { return }
+    follow(app, via: "activation", started: DispatchTime.now())
+  }
 
+  private func follow(_ app: NSRunningApplication, via source: String, started: DispatchTime) {
     let pid = app.processIdentifier
     guard pid != ProcessInfo.processInfo.processIdentifier else { return }
 
@@ -114,11 +131,10 @@ final class AppSpaceFollower {
       return
     }
 
-    let started = DispatchTime.now()
     let result = iss_switch_to_app_space(pid)
     let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
-    NSLog("ISS follow: %@ -> result %d in %.1f ms",
-          app.localizedName ?? "?", Int(result.rawValue), elapsedMs)
+    NSLog("ISS follow (%@): %@ -> result %d in %.1f ms",
+          source, app.localizedName ?? "?", Int(result.rawValue), elapsedMs)
 
     if result == ISSAppSpaceSwitched {
       followTarget = pid
