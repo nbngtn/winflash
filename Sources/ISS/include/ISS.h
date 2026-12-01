@@ -128,7 +128,7 @@ typedef enum {
 } ISSAppSpaceResult;
 
 /**
- * @brief Instantly switches to the Space holding the given app's focused window.
+ * @brief Instantly switches to the Space holding the given app's most recently used window.
  *
  * Intended to be called when an app is activated (Cmd-Tab, Dock, Spotlight...)
  * while macOS's own "switch to a Space with open windows for the application"

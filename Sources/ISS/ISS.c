@@ -61,7 +61,6 @@ extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
 // Mask 0x7 asks for every Space a window belongs to (current, others, all).
 extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
-extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWindowID) __attribute__((weak_import));
 
 static CFMachPortRef globalTap = NULL;
 static CFRunLoopSourceRef globalSource = NULL;
@@ -948,23 +947,6 @@ static CGWindowID window_number(CFDictionaryRef windowInfo) {
     return windowID;
 }
 
-// True when one of the app's regular windows is on a Space currently shown on any display.
-static bool app_has_visible_window(pid_t pid) {
-    CFArrayRef windows = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-    if (!windows) {
-        return false;
-    }
-    bool visible = false;
-    const CFIndex count = CFArrayGetCount(windows);
-    for (CFIndex i = 0; i < count && !visible; i++) {
-        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
-        visible = window_owner_pid(info) == pid && window_is_regular(info);
-    }
-    CFRelease(windows);
-    return visible;
-}
-
 static void append_window_id(CFMutableArrayRef ids, CGWindowID windowID) {
     if (windowID == 0) {
         return;
@@ -974,57 +956,42 @@ static void append_window_id(CFMutableArrayRef ids, CGWindowID windowID) {
     if (!number) {
         return;
     }
-    if (!CFArrayContainsValue(ids, CFRangeMake(0, CFArrayGetCount(ids)), number)) {
-        CFArrayAppendValue(ids, number);
-    }
+    CFArrayAppendValue(ids, number);
     CFRelease(number);
 }
 
-static void append_ax_window(CFMutableArrayRef ids, AXUIElementRef app, CFStringRef attribute) {
-    if (&_AXUIElementGetWindow == NULL) {
-        return;
-    }
-    CFTypeRef window = NULL;
-    if (AXUIElementCopyAttributeValue(app, attribute, &window) != kAXErrorSuccess || !window) {
-        return;
-    }
-    if (CFGetTypeID(window) == AXUIElementGetTypeID()) {
-        CGWindowID windowID = 0;
-        if (_AXUIElementGetWindow((AXUIElementRef)window, &windowID) == kAXErrorSuccess) {
-            append_window_id(ids, windowID);
-        }
-    }
-    CFRelease(window);
-}
-
-// Candidate windows in priority order: the app's focused and main windows
-// (what macOS itself would switch to), then its other windows front to back.
-static CFArrayRef copy_candidate_windows(pid_t pid) {
-    CFMutableArrayRef ids = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
-    if (!ids) {
+// One pass over the window server's list (no Accessibility round-trips to the
+// app being activated, which can stall while it is busy activating).
+// Windows come back front to back, so the app's most recently used window is
+// first. Returns NULL and sets *outVisible when a window is already on screen.
+static CFArrayRef copy_candidate_windows(pid_t pid, bool *outVisible) {
+    *outVisible = false;
+    CFArrayRef windows = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!windows) {
         return NULL;
     }
 
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
-    if (app) {
-        append_ax_window(ids, app, kAXFocusedWindowAttribute);
-        append_ax_window(ids, app, kAXMainWindowAttribute);
-        CFRelease(app);
-    }
-
-    CFArrayRef windows = CGWindowListCopyWindowInfo(
-        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-    if (windows) {
-        const CFIndex count = CFArrayGetCount(windows);
-        for (CFIndex i = 0; i < count; i++) {
-            CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
-            if (window_owner_pid(info) == pid && window_is_regular(info)) {
-                append_window_id(ids, window_number(info));
-            }
+    CFMutableArrayRef ids = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    const CFIndex count = CFArrayGetCount(windows);
+    for (CFIndex i = 0; ids && i < count; i++) {
+        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+        if (window_owner_pid(info) != pid || !window_is_regular(info)) {
+            continue;
         }
-        CFRelease(windows);
+        CFBooleanRef onscreen = (CFBooleanRef)CFDictionaryGetValue(info, kCGWindowIsOnscreen);
+        if (onscreen && CFBooleanGetValue(onscreen)) {
+            *outVisible = true;
+            break;
+        }
+        append_window_id(ids, window_number(info));
     }
+    CFRelease(windows);
 
+    if (*outVisible && ids) {
+        CFRelease(ids);
+        return NULL;
+    }
     return ids;
 }
 
@@ -1123,16 +1090,16 @@ ISSAppSpaceResult iss_switch_to_app_space(pid_t pid) {
         return ISSAppSpaceFailed;
     }
 
-    if (app_has_visible_window(pid)) {
-        return ISSAppSpaceAlreadyVisible;
-    }
-
     CGSConnectionID connection = CGSMainConnectionID();
     if (connection == 0) {
         return ISSAppSpaceFailed;
     }
 
-    CFArrayRef candidates = copy_candidate_windows(pid);
+    bool visible = false;
+    CFArrayRef candidates = copy_candidate_windows(pid, &visible);
+    if (visible) {
+        return ISSAppSpaceAlreadyVisible;
+    }
     if (!candidates) {
         return ISSAppSpaceFailed;
     }

@@ -114,7 +114,13 @@ final class AppSpaceFollower {
       return
     }
 
-    if iss_switch_to_app_space(pid) == ISSAppSpaceSwitched {
+    let started = DispatchTime.now()
+    let result = iss_switch_to_app_space(pid)
+    let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+    NSLog("ISS follow: %@ -> result %d in %.1f ms",
+          app.localizedName ?? "?", Int(result.rawValue), elapsedMs)
+
+    if result == ISSAppSpaceSwitched {
       followTarget = pid
       followUntil = now.addingTimeInterval(settleInterval)
       // The Dock applies our gestures asynchronously; make sure the picked

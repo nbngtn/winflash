@@ -393,7 +393,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       queue: .main
     ) { [weak self] notification in
       let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-      Task { @MainActor [weak self] in
+      // Delivered on the main queue: handle it right away instead of hopping
+      // through a Task, so the Space switch starts as early as possible.
+      MainActor.assumeIsolated {
         if let app {
           AppSpaceFollower.shared.handleActivation(of: app)
         }
