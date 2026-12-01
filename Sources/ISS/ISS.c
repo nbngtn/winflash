@@ -95,6 +95,7 @@ static const CGEventFlags kSwitcherModifierMask =
 // Private: toggles system symbolic hotkeys (1 = Cmd-Tab, 2 = Cmd-Shift-Tab).
 extern CGError CGSSetSymbolicHotKeyEnabled(int hotKey, bool enabled) __attribute__((weak_import));
 static bool nativeCommandTabDisabled = false;
+static void set_native_command_tab_enabled(bool enabled);
 
 // Cmd-Tab app switcher tracking
 static ISSAppSwitcherCommitCallback appSwitcherCommitCallback = NULL;
