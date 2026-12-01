@@ -11,8 +11,8 @@ import ISS
 final class FocusedWindowObserver {
   static let shared = FocusedWindowObserver()
 
-  /// Called with the owning pid and the CGWindowID of the newly focused window.
-  var onWindowFocused: (@MainActor (pid_t, UInt32) -> Void)?
+  /// Called with the owning pid, the CGWindowID and the element of the newly focused window.
+  var onWindowFocused: (@MainActor (pid_t, UInt32, AXUIElement) -> Void)?
 
   private var observers: [pid_t: AXObserver] = [:]
   private var launchObserver: Any?
@@ -85,7 +85,7 @@ final class FocusedWindowObserver {
     guard AXUIElementGetPid(element, &pid) == .success else { return }
     let windowID = iss_window_id_for_ax_element(element)
     guard windowID != 0 else { return }
-    onWindowFocused?(pid, windowID)
+    onWindowFocused?(pid, windowID, element)
   }
 }
 

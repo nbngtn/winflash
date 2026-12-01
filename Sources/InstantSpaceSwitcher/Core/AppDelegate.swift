@@ -49,6 +49,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     AppSpaceFollower.shared.applyOnLaunch()
+    FocusedWindowObserver.shared.onWindowFocused = { pid, windowID, element in
+      WindowSwitcher.shared.noteWindowFocused(windowID, element: element)
+      AppSpaceFollower.shared.handleWindowFocused(pid: pid, windowID: windowID)
+    }
+    FocusedWindowObserver.shared.start()
+    WindowSwitcher.shared.applySettings()
     iss_set_app_switcher_commit_callback {
       MainActor.assumeIsolated {
         AppSpaceFollower.shared.handleSwitcherCommit()

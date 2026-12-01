@@ -140,6 +140,31 @@ typedef enum {
  */
 ISSAppSpaceResult iss_switch_to_app_space(pid_t pid);
 
+/** @brief Events from the built-in window switcher's key handling. */
+typedef enum {
+    ISSSwitcherEventNext = 0,     /**< Modifier+Tab or Right arrow */
+    ISSSwitcherEventPrevious = 1, /**< Modifier+Shift+Tab or Left arrow */
+    ISSSwitcherEventCommit = 2,   /**< Modifier released or Return */
+    ISSSwitcherEventCancel = 3    /**< Escape */
+} ISSSwitcherEvent;
+
+/** @brief Modifier that, held with Tab, opens the built-in window switcher. */
+typedef enum {
+    ISSSwitcherModifierCommand = 0, /**< Cmd-Tab; the macOS app switcher is turned off while enabled */
+    ISSSwitcherModifierOption = 1   /**< Option-Tab */
+} ISSSwitcherModifier;
+
+typedef void (*ISSWindowSwitcherCallback)(ISSSwitcherEvent event);
+
+/**
+ * @brief Enables the built-in window switcher's key handling in the event tap.
+ * The callback runs synchronously on the main thread. With the Command
+ * modifier, the system Cmd-Tab is disabled until this is turned off or
+ * iss_destroy() runs.
+ */
+void iss_set_window_switcher(bool enabled, ISSSwitcherModifier modifier,
+                             ISSWindowSwitcherCallback callback);
+
 /**
  * @brief Callback invoked when the Cmd-Tab app switcher commits (Cmd released
  * after Cmd+Tab). Called synchronously from the event tap on the main thread,
@@ -159,6 +184,11 @@ void iss_set_app_switcher_commit_callback(ISSAppSwitcherCommitCallback callback)
  * @param windowID The CGWindowID of the window.
  */
 ISSAppSpaceResult iss_switch_to_window_space(uint32_t windowID);
+
+/**
+ * @brief Number of Spaces a window belongs to (0 for minimized/hidden windows).
+ */
+unsigned int iss_window_space_count(uint32_t windowID);
 
 /**
  * @brief Returns the CGWindowID behind an Accessibility window element, or 0.

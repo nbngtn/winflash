@@ -82,6 +82,20 @@ static double gestureSpeed = 2000.0;
 
 static ISSSwitchCallback switchCallback = NULL;
 
+// Built-in window switcher (Windows-style Alt-Tab)
+static ISSWindowSwitcherCallback windowSwitcherCallback = NULL;
+static CGEventFlags windowSwitcherModifier = 0;
+static bool windowSwitcherOpen = false;
+static const int64_t kKeyCodeReturn = 36;
+static const int64_t kKeyCodeLeftArrow = 123;
+static const int64_t kKeyCodeRightArrow = 124;
+static const CGEventFlags kSwitcherModifierMask =
+    kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl;
+
+// Private: toggles system symbolic hotkeys (1 = Cmd-Tab, 2 = Cmd-Shift-Tab).
+extern CGError CGSSetSymbolicHotKeyEnabled(int hotKey, bool enabled) __attribute__((weak_import));
+static bool nativeCommandTabDisabled = false;
+
 // Cmd-Tab app switcher tracking
 static ISSAppSwitcherCommitCallback appSwitcherCommitCallback = NULL;
 static bool appSwitcherActive = false;
@@ -178,6 +192,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         if (globalTap) CGEventTapEnable(globalTap, true);
         // Anything we posted while disabled never reaches us, so stop waiting for it
         syntheticEventsToPassThrough = 0;
+        // We may have missed the modifier release; close the switcher.
+        if (windowSwitcherOpen && windowSwitcherCallback) {
+            windowSwitcherOpen = false;
+            windowSwitcherCallback(ISSSwitcherEventCancel);
+        }
         return event;
     }
 
@@ -194,6 +213,49 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         (eventType == kCGSEventDockControl || eventType == kCGSEventGesture)) {
         syntheticEventsToPassThrough--;
         return event;
+    }
+
+    // Built-in window switcher: Modifier+Tab opens it / moves the selection,
+    // releasing the modifier commits. Keys it uses are swallowed.
+    if (windowSwitcherCallback &&
+        (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged)) {
+        CGEventFlags flags = CGEventGetFlags(event);
+        bool modifierDown = (flags & windowSwitcherModifier) != 0;
+        if (type == kCGEventFlagsChanged) {
+            if (windowSwitcherOpen && !modifierDown) {
+                windowSwitcherOpen = false;
+                windowSwitcherCallback(ISSSwitcherEventCommit);
+            }
+        } else {
+            int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            bool shift = (flags & kCGEventFlagMaskShift) != 0;
+            // Only the chosen modifier (plus Shift) may be held to open it.
+            bool onlyOurModifier = (flags & kSwitcherModifierMask) == windowSwitcherModifier;
+            if (keyCode == kKeyCodeTab && modifierDown && (windowSwitcherOpen || onlyOurModifier)) {
+                if (type == kCGEventKeyDown) {
+                    windowSwitcherOpen = true;
+                    windowSwitcherCallback(shift ? ISSSwitcherEventPrevious : ISSSwitcherEventNext);
+                }
+                return NULL;
+            }
+            if (windowSwitcherOpen) {
+                if (type == kCGEventKeyDown) {
+                    if (keyCode == kKeyCodeEscape) {
+                        windowSwitcherOpen = false;
+                        windowSwitcherCallback(ISSSwitcherEventCancel);
+                    } else if (keyCode == kKeyCodeLeftArrow) {
+                        windowSwitcherCallback(ISSSwitcherEventPrevious);
+                    } else if (keyCode == kKeyCodeRightArrow) {
+                        windowSwitcherCallback(ISSSwitcherEventNext);
+                    } else if (keyCode == kKeyCodeReturn) {
+                        windowSwitcherOpen = false;
+                        windowSwitcherCallback(ISSSwitcherEventCommit);
+                    }
+                }
+                // Nothing typed while the switcher is open reaches the app.
+                return NULL;
+            }
+        }
     }
 
     // Follow the Cmd-Tab switcher: Cmd+Tab opens it, releasing Cmd commits the
@@ -758,6 +820,10 @@ bool iss_init(void) {
 
 void iss_destroy(void) {
     syntheticEventsToPassThrough = 0;
+    windowSwitcherCallback = NULL;
+    if (nativeCommandTabDisabled) {
+        set_native_command_tab_enabled(true);
+    }
     if (predictionsDict) {
         CFRelease(predictionsDict);
         predictionsDict = NULL;
@@ -1214,6 +1280,34 @@ ISSAppSpaceResult iss_switch_to_window_space(uint32_t windowID) {
     return result;
 }
 
+unsigned int iss_window_space_count(uint32_t windowID) {
+    if (windowID == 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+        return 0;
+    }
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return 0;
+    }
+    int64_t value = windowID;
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &value);
+    if (!number) {
+        return 0;
+    }
+    CFArrayRef ids = CFArrayCreate(NULL, (const void **)&number, 1, &kCFTypeArrayCallBacks);
+    CFRelease(number);
+    if (!ids) {
+        return 0;
+    }
+    CFArrayRef spaces = CGSCopySpacesForWindows(connection, 0x7, ids);
+    CFRelease(ids);
+    if (!spaces) {
+        return 0;
+    }
+    unsigned int count = (unsigned int)CFArrayGetCount(spaces);
+    CFRelease(spaces);
+    return count;
+}
+
 uint32_t iss_window_id_for_ax_element(AXUIElementRef element) {
     if (!element || &_AXUIElementGetWindow == NULL) {
         return 0;
@@ -1243,6 +1337,32 @@ void iss_reset_predictions(void) {
     if (gestures_in_flight()) return;
     if (predictionsDict) {
         CFDictionaryRemoveAllValues(predictionsDict);
+    }
+}
+
+static void set_native_command_tab_enabled(bool enabled) {
+    if (&CGSSetSymbolicHotKeyEnabled == NULL) {
+        return;
+    }
+    CGSSetSymbolicHotKeyEnabled(1, enabled);
+    CGSSetSymbolicHotKeyEnabled(2, enabled);
+    nativeCommandTabDisabled = !enabled;
+}
+
+void iss_set_window_switcher(bool enabled, ISSSwitcherModifier modifier,
+                             ISSWindowSwitcherCallback callback) {
+    windowSwitcherOpen = false;
+    windowSwitcherCallback = (enabled && callback) ? callback : NULL;
+    windowSwitcherModifier = modifier == ISSSwitcherModifierOption
+        ? kCGEventFlagMaskAlternate : kCGEventFlagMaskCommand;
+
+    // Using Cmd-Tab means taking it over from the macOS app switcher.
+    // The first call also repairs a Cmd-Tab left disabled by a crash.
+    static bool nativeStateSynced = false;
+    bool wantNativeOff = windowSwitcherCallback && modifier == ISSSwitcherModifierCommand;
+    if (!nativeStateSynced || wantNativeOff != nativeCommandTabDisabled) {
+        nativeStateSynced = true;
+        set_native_command_tab_enabled(!wantNativeOff);
     }
 }
 

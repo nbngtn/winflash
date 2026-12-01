@@ -52,7 +52,6 @@ final class AppSpaceFollower {
   func setEnabled(_ enabled: Bool) {
     let defaults = UserDefaults.standard
     defaults.set(enabled, forKey: Self.enabledDefaultsKey)
-    updateWindowObserver()
 
     if enabled {
       let current = Self.systemAutoSwitchEnabled
@@ -71,20 +70,16 @@ final class AppSpaceFollower {
 
   /// Re-applies the system preference on launch in case something reset it.
   func applyOnLaunch() {
-    FocusedWindowObserver.shared.onWindowFocused = { pid, windowID in
-      AppSpaceFollower.shared.handleWindowFocused(pid: pid, windowID: windowID)
-    }
-    updateWindowObserver()
     guard isEnabled, Self.systemAutoSwitchEnabled else { return }
     Self.writeSystemAutoSwitch(false)
   }
 
-  private func updateWindowObserver() {
-    if isEnabled {
-      FocusedWindowObserver.shared.start()
-    } else {
-      FocusedWindowObserver.shared.stop()
-    }
+  /// Another part of the app (the window switcher) just switched Spaces to
+  /// show this app: treat it like our own switch so we don't fight it.
+  func noteSwitched(to pid: pid_t) {
+    followTarget = pid
+    followUntil = Date().addingTimeInterval(settleInterval)
+    pendingWindow = nil
   }
 
   private static func writeSystemAutoSwitch(_ enabled: Bool) {

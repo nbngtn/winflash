@@ -15,6 +15,9 @@ final class GeneralSettingsViewController: NSViewController {
     checkboxWithTitle: "Override swipe gesture", target: nil, action: nil)
   private let followAppActivationCheckbox = NSButton(
     checkboxWithTitle: "Switch instantly to an app's Space when activating it", target: nil, action: nil)
+  private let windowSwitcherCheckbox = NSButton(
+    checkboxWithTitle: "Window switcher (Windows-style)", target: nil, action: nil)
+  private let windowSwitcherModifierPopup = NSPopUpButton()
   private let animationSpeedPopup = NSPopUpButton()
   private let animationSpeedLabel = NSTextField(labelWithString: "Animation Speed:")
   private let launchAtLoginCheckbox = NSButton(
@@ -56,6 +59,11 @@ final class GeneralSettingsViewController: NSViewController {
     swipeOverrideCheckbox.target = self
     swipeOverrideCheckbox.action = #selector(swipeOverrideChanged)
     followAppActivationCheckbox.target = self
+    windowSwitcherCheckbox.target = self
+    windowSwitcherCheckbox.action = #selector(windowSwitcherChanged)
+    windowSwitcherModifierPopup.target = self
+    windowSwitcherModifierPopup.action = #selector(windowSwitcherModifierChanged)
+    windowSwitcherModifierPopup.addItems(withTitles: ["⌘ Command-Tab (replaces macOS)", "⌥ Option-Tab"])
     followAppActivationCheckbox.action = #selector(followAppActivationChanged)
     animationSpeedPopup.target = self
     animationSpeedPopup.action = #selector(animationSpeedChanged)
@@ -84,6 +92,20 @@ final class GeneralSettingsViewController: NSViewController {
       ]))
     followAppActivationCheckbox.attributedTitle = followTitle
     formView.addRow(label: nil, control: followAppActivationCheckbox)
+
+    let switcherTitle = NSMutableAttributedString(string: "Window switcher (Windows-style)\n")
+    switcherTitle.append(NSAttributedString(
+      string: "Every window on every Space; picking one jumps there instantly. Quit BetterCommandTab first",
+      attributes: [
+        .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+        .foregroundColor: NSColor.secondaryLabelColor
+      ]))
+    windowSwitcherCheckbox.attributedTitle = switcherTitle
+    let switcherRow = NSStackView(views: [windowSwitcherCheckbox, windowSwitcherModifierPopup])
+    switcherRow.orientation = .horizontal
+    switcherRow.spacing = 8
+    switcherRow.alignment = .firstBaseline
+    formView.addRow(label: nil, control: switcherRow)
 
     let experimentalTitle = NSMutableAttributedString(string: "Enable Mission Control/Exposé detection\n")
     let sublabel = NSAttributedString(
@@ -140,6 +162,8 @@ final class GeneralSettingsViewController: NSViewController {
     swipeOverrideCheckbox.state = defaults.bool(forKey: "swipeOverride") ? .on : .off
     followAppActivationCheckbox.state =
       defaults.bool(forKey: AppSpaceFollower.enabledDefaultsKey) ? .on : .off
+    windowSwitcherCheckbox.state = defaults.bool(forKey: WindowSwitcher.enabledDefaultsKey) ? .on : .off
+    windowSwitcherModifierPopup.selectItem(at: defaults.integer(forKey: WindowSwitcher.modifierDefaultsKey) == 1 ? 1 : 0)
 
     let animationSpeedValue = defaults.double(forKey: "gestureSpeed")
     if animationSpeedValue > 0 {
@@ -190,6 +214,21 @@ final class GeneralSettingsViewController: NSViewController {
 
   @objc private func followAppActivationChanged(_ sender: NSButton) {
     AppSpaceFollower.shared.setEnabled(sender.state == .on)
+  }
+
+  @objc private func windowSwitcherChanged(_ sender: NSButton) {
+    defaults.set(sender.state == .on, forKey: WindowSwitcher.enabledDefaultsKey)
+    WindowSwitcher.shared.applySettings()
+    // Without this, macOS would animate to the picked window's Space itself.
+    if sender.state == .on, followAppActivationCheckbox.state == .off {
+      followAppActivationCheckbox.state = .on
+      AppSpaceFollower.shared.setEnabled(true)
+    }
+  }
+
+  @objc private func windowSwitcherModifierChanged(_ sender: NSPopUpButton) {
+    defaults.set(sender.indexOfSelectedItem == 1 ? 1 : 0, forKey: WindowSwitcher.modifierDefaultsKey)
+    WindowSwitcher.shared.applySettings()
   }
 
   @objc private func animationSpeedChanged(_ sender: NSPopUpButton) {
