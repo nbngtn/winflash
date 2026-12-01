@@ -48,6 +48,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       iss_set_overlay_detection_enabled(true)
     }
 
+    AppSpaceFollower.shared.applyOnLaunch()
+    FocusedWindowObserver.shared.onWindowFocused = { pid, windowID, element in
+      WindowSwitcher.shared.noteWindowFocused(windowID, element: element)
+      AppSpaceFollower.shared.handleWindowFocused(pid: pid, windowID: windowID)
+    }
+    FocusedWindowObserver.shared.start()
+    WindowSwitcher.shared.applySettings()
+    iss_set_app_switcher_commit_callback {
+      MainActor.assumeIsolated {
+        AppSpaceFollower.shared.handleSwitcherCommit()
+      }
+    }
+
     iss_set_switch_callback { newSpaceIndex in
       DispatchQueue.main.async {
         OSDWindow.shared.show(message: "\(newSpaceIndex + 1)")
@@ -368,6 +381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) { [weak self] _ in
       Task { @MainActor [weak self] in
         guard let self else { return }
+        AppSpaceFollower.shared.noteSpaceChanged()
         self.refreshSpaceInfo()
         iss_reset_predictions()
         self.menuBarController.scheduleRefresh(after: 0.2)
@@ -388,8 +402,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       forName: NSWorkspace.didActivateApplicationNotification,
       object: nil,
       queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor [weak self] in
+    ) { [weak self] notification in
+      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      // Delivered on the main queue: handle it right away instead of hopping
+      // through a Task, so the Space switch starts as early as possible.
+      MainActor.assumeIsolated {
+        if let app {
+          AppSpaceFollower.shared.handleActivation(of: app)
+        }
         self?.menuBarController.scheduleRefresh(after: 0.1)
       }
     }

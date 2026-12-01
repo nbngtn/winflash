@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static const CGEventField kCGSEventTypeField = (CGEventField)55;
@@ -58,6 +59,9 @@ extern CFArrayRef CGSCopyManagedDisplaySpaces(CGSConnectionID connection, CFStri
 extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connection) __attribute__((weak_import));
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
+// Mask 0x7 asks for every Space a window belongs to (current, others, all).
+extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWindowID) __attribute__((weak_import));
+extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
 
 static CFMachPortRef globalTap = NULL;
 static CFRunLoopSourceRef globalSource = NULL;
@@ -77,6 +81,27 @@ static unsigned int syntheticEventsToPassThrough = 0;
 static double gestureSpeed = 2000.0;
 
 static ISSSwitchCallback switchCallback = NULL;
+
+// Built-in window switcher (Windows-style Alt-Tab)
+static ISSWindowSwitcherCallback windowSwitcherCallback = NULL;
+static CGEventFlags windowSwitcherModifier = 0;
+static bool windowSwitcherOpen = false;
+static const int64_t kKeyCodeReturn = 36;
+static const int64_t kKeyCodeLeftArrow = 123;
+static const int64_t kKeyCodeRightArrow = 124;
+static const CGEventFlags kSwitcherModifierMask =
+    kCGEventFlagMaskCommand | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl;
+
+// Private: toggles system symbolic hotkeys (1 = Cmd-Tab, 2 = Cmd-Shift-Tab).
+extern CGError CGSSetSymbolicHotKeyEnabled(int hotKey, bool enabled) __attribute__((weak_import));
+static bool nativeCommandTabDisabled = false;
+static void set_native_command_tab_enabled(bool enabled);
+
+// Cmd-Tab app switcher tracking
+static ISSAppSwitcherCommitCallback appSwitcherCommitCallback = NULL;
+static bool appSwitcherActive = false;
+static const int64_t kKeyCodeTab = 48;
+static const int64_t kKeyCodeEscape = 53;
 
 // Predictions dictionary: DisplayID (CFStringRef) -> Index (CFNumberRef)
 static CFMutableDictionaryRef predictionsDict = NULL;
@@ -168,6 +193,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         if (globalTap) CGEventTapEnable(globalTap, true);
         // Anything we posted while disabled never reaches us, so stop waiting for it
         syntheticEventsToPassThrough = 0;
+        // We may have missed the modifier release; close the switcher.
+        if (windowSwitcherOpen && windowSwitcherCallback) {
+            windowSwitcherOpen = false;
+            windowSwitcherCallback(ISSSwitcherEventCancel);
+        }
         return event;
     }
 
@@ -184,6 +214,69 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         (eventType == kCGSEventDockControl || eventType == kCGSEventGesture)) {
         syntheticEventsToPassThrough--;
         return event;
+    }
+
+    // Built-in window switcher: Modifier+Tab opens it / moves the selection,
+    // releasing the modifier commits. Keys it uses are swallowed.
+    if (windowSwitcherCallback &&
+        (type == kCGEventKeyDown || type == kCGEventKeyUp || type == kCGEventFlagsChanged)) {
+        CGEventFlags flags = CGEventGetFlags(event);
+        bool modifierDown = (flags & windowSwitcherModifier) != 0;
+        if (type == kCGEventFlagsChanged) {
+            if (windowSwitcherOpen && !modifierDown) {
+                windowSwitcherOpen = false;
+                windowSwitcherCallback(ISSSwitcherEventCommit);
+            }
+        } else {
+            int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            bool shift = (flags & kCGEventFlagMaskShift) != 0;
+            // Only the chosen modifier (plus Shift) may be held to open it.
+            bool onlyOurModifier = (flags & kSwitcherModifierMask) == windowSwitcherModifier;
+            if (keyCode == kKeyCodeTab && modifierDown && (windowSwitcherOpen || onlyOurModifier)) {
+                if (type == kCGEventKeyDown) {
+                    windowSwitcherOpen = true;
+                    windowSwitcherCallback(shift ? ISSSwitcherEventPrevious : ISSSwitcherEventNext);
+                }
+                return NULL;
+            }
+            if (windowSwitcherOpen) {
+                if (type == kCGEventKeyDown) {
+                    if (keyCode == kKeyCodeEscape) {
+                        windowSwitcherOpen = false;
+                        windowSwitcherCallback(ISSSwitcherEventCancel);
+                    } else if (keyCode == kKeyCodeLeftArrow) {
+                        windowSwitcherCallback(ISSSwitcherEventPrevious);
+                    } else if (keyCode == kKeyCodeRightArrow) {
+                        windowSwitcherCallback(ISSSwitcherEventNext);
+                    } else if (keyCode == kKeyCodeReturn) {
+                        windowSwitcherOpen = false;
+                        windowSwitcherCallback(ISSSwitcherEventCommit);
+                    }
+                }
+                // Nothing typed while the switcher is open reaches the app.
+                return NULL;
+            }
+        }
+    }
+
+    // Follow the Cmd-Tab switcher: Cmd+Tab opens it, releasing Cmd commits the
+    // selection. Report the commit while the switcher is still on screen, before
+    // the Dock activates the app, so the Space can change without waiting.
+    if (appSwitcherCommitCallback &&
+        (type == kCGEventKeyDown || type == kCGEventFlagsChanged)) {
+        CGEventFlags flags = CGEventGetFlags(event);
+        bool commandDown = (flags & kCGEventFlagMaskCommand) != 0;
+        if (type == kCGEventKeyDown) {
+            int64_t keyCode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+            if (commandDown && keyCode == kKeyCodeTab) {
+                appSwitcherActive = true;
+            } else if (keyCode == kKeyCodeEscape) {
+                appSwitcherActive = false;
+            }
+        } else if (appSwitcherActive && !commandDown) {
+            appSwitcherActive = false;
+            appSwitcherCommitCallback();
+        }
     }
 
     if (!swipeOverrideEnabled) return event;
@@ -693,6 +786,7 @@ bool iss_init(void) {
     }
 
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp)
+        | CGEventMaskBit(kCGEventFlagsChanged)
         | (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
     globalTap = CGEventTapCreate(
         kCGSessionEventTap,
@@ -727,6 +821,10 @@ bool iss_init(void) {
 
 void iss_destroy(void) {
     syntheticEventsToPassThrough = 0;
+    windowSwitcherCallback = NULL;
+    if (nativeCommandTabDisabled) {
+        set_native_command_tab_enabled(true);
+    }
     if (predictionsDict) {
         CFRelease(predictionsDict);
         predictionsDict = NULL;
@@ -794,21 +892,17 @@ bool iss_switch(ISSDirection direction) {
     return iss_perform_switch_gesture(direction, gestureSpeed);
 }
 
-bool iss_switch_to_index(unsigned int targetIndex) {
-    ISSSpaceInfo info;
-    if (!iss_get_space_info(&info)) {
-        return false;
-    }
+// Posts the gestures that move the given display from its current Space to targetIndex.
+static bool switch_display_to_index(const ISSSpaceInfo *info, unsigned int targetIndex) {
+    assert(info->spaceCount > 0);
 
-    assert(info.spaceCount > 0);
-
-    bool outOfBounds = targetIndex >= info.spaceCount;
+    bool outOfBounds = targetIndex >= info->spaceCount;
     if (outOfBounds) {
-        targetIndex = info.spaceCount - 1;
+        targetIndex = info->spaceCount - 1;
     }
 
     unsigned int predicted;
-    unsigned int currentIndex = get_prediction(info.displayID, &predicted) ? predicted : info.currentIndex;
+    unsigned int currentIndex = get_prediction(info->displayID, &predicted) ? predicted : info->currentIndex;
 
     if (currentIndex == targetIndex) {
         return !outOfBounds;
@@ -826,9 +920,404 @@ bool iss_switch_to_index(unsigned int targetIndex) {
         }
     }
 
-    set_prediction(info.displayID, targetIndex);
+    set_prediction(info->displayID, targetIndex);
     if (switchCallback) { switchCallback(targetIndex); }
     return !outOfBounds;
+}
+
+bool iss_switch_to_index(unsigned int targetIndex) {
+    ISSSpaceInfo info;
+    if (!iss_get_space_info(&info)) {
+        return false;
+    }
+
+    return switch_display_to_index(&info, targetIndex);
+}
+
+bool iss_is_switch_in_flight(void) {
+    return gestures_in_flight();
+}
+
+// MARK: - Switch to the Space of an activated app
+
+bool iss_find_space_in_display_list(CFArrayRef displays, uint64_t spaceID,
+                                    ISSSpaceInfo *outInfo, unsigned int *outIndex) {
+    if (!displays || !outInfo || !outIndex || spaceID == 0) {
+        return false;
+    }
+
+    const CFIndex displayCount = CFArrayGetCount(displays);
+    for (CFIndex d = 0; d < displayCount; d++) {
+        const void *displayValue = CFArrayGetValueAtIndex(displays, d);
+        if (!displayValue || CFGetTypeID(displayValue) != CFDictionaryGetTypeID()) {
+            continue;
+        }
+        CFDictionaryRef displayDict = (CFDictionaryRef)displayValue;
+
+        const void *spacesValue = CFDictionaryGetValue(displayDict, CFSTR("Spaces"));
+        if (!spacesValue || CFGetTypeID(spacesValue) != CFArrayGetTypeID()) {
+            continue;
+        }
+
+        // Index Spaces the same way extract_space_info_from_display() does,
+        // so the result can be fed straight into switch_display_to_index().
+        CFArrayRef spaces = (CFArrayRef)spacesValue;
+        const CFIndex spaceCount = CFArrayGetCount(spaces);
+        unsigned int counted = 0;
+        bool found = false;
+        unsigned int foundIndex = 0;
+        for (CFIndex i = 0; i < spaceCount; i++) {
+            const void *spaceValue = CFArrayGetValueAtIndex(spaces, i);
+            if (!spaceValue || CFGetTypeID(spaceValue) != CFDictionaryGetTypeID()) {
+                continue;
+            }
+            CFNumberRef idNumber = (CFNumberRef)CFDictionaryGetValue((CFDictionaryRef)spaceValue, CFSTR("id64"));
+            if (!idNumber || CFGetTypeID(idNumber) != CFNumberGetTypeID()) {
+                continue;
+            }
+            uint64_t candidate = 0;
+            if (!CFNumberGetValue(idNumber, kCFNumberSInt64Type, &candidate)) {
+                continue;
+            }
+            if (!found && candidate == spaceID) {
+                found = true;
+                foundIndex = counted;
+            }
+            counted++;
+        }
+
+        if (!found) {
+            continue;
+        }
+
+        // The display's own current Space gives us its current index.
+        ISSSpaceInfo info;
+        memset(&info, 0, sizeof(info));
+        if (!extract_space_info_from_display(displayDict, 0, false, &info)) {
+            return false;
+        }
+        *outInfo = info;
+        *outIndex = foundIndex;
+        return true;
+    }
+
+    return false;
+}
+
+static bool window_is_regular(CFDictionaryRef windowInfo) {
+    int layer = -1;
+    CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(windowInfo, kCGWindowLayer);
+    if (!layerNum || !CFNumberGetValue(layerNum, kCFNumberIntType, &layer) || layer != 0) {
+        return false;
+    }
+    double alpha = 1.0;
+    CFNumberRef alphaNum = (CFNumberRef)CFDictionaryGetValue(windowInfo, kCGWindowAlpha);
+    if (alphaNum && CFNumberGetValue(alphaNum, kCFNumberDoubleType, &alpha) && alpha <= 0.0) {
+        return false;
+    }
+    CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(windowInfo, kCGWindowBounds);
+    CGRect bounds;
+    if (!boundsDict || !CGRectMakeWithDictionaryRepresentation(boundsDict, &bounds)) {
+        return false;
+    }
+    // Skip tiny helper windows (status items, invisible key windows, ...)
+    return bounds.size.width > 40 && bounds.size.height > 40;
+}
+
+static pid_t window_owner_pid(CFDictionaryRef windowInfo) {
+    pid_t ownerPid = 0;
+    CFNumberRef pidNum = (CFNumberRef)CFDictionaryGetValue(windowInfo, kCGWindowOwnerPID);
+    if (pidNum) {
+        CFNumberGetValue(pidNum, kCFNumberIntType, &ownerPid);
+    }
+    return ownerPid;
+}
+
+static CGWindowID window_number(CFDictionaryRef windowInfo) {
+    CGWindowID windowID = 0;
+    CFNumberRef idNum = (CFNumberRef)CFDictionaryGetValue(windowInfo, kCGWindowNumber);
+    if (idNum) {
+        CFNumberGetValue(idNum, kCFNumberSInt32Type, &windowID);
+    }
+    return windowID;
+}
+
+static void append_window_id(CFMutableArrayRef ids, CGWindowID windowID) {
+    if (windowID == 0) {
+        return;
+    }
+    int64_t value = windowID;
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &value);
+    if (!number) {
+        return;
+    }
+    CFArrayAppendValue(ids, number);
+    CFRelease(number);
+}
+
+// One pass over the window server's list (no Accessibility round-trips to the
+// app being activated, which can stall while it is busy activating).
+// Windows come back front to back, so the app's most recently used window is
+// first. Returns NULL and sets *outVisible when a window is already on screen.
+static CFArrayRef copy_candidate_windows(pid_t pid, bool *outVisible) {
+    *outVisible = false;
+    CFArrayRef windows = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!windows) {
+        return NULL;
+    }
+
+    CFMutableArrayRef ids = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    const CFIndex count = CFArrayGetCount(windows);
+    for (CFIndex i = 0; ids && i < count; i++) {
+        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+        if (window_owner_pid(info) != pid || !window_is_regular(info)) {
+            continue;
+        }
+        CFBooleanRef onscreen = (CFBooleanRef)CFDictionaryGetValue(info, kCGWindowIsOnscreen);
+        if (onscreen && CFBooleanGetValue(onscreen)) {
+            *outVisible = true;
+            break;
+        }
+        append_window_id(ids, window_number(info));
+    }
+    CFRelease(windows);
+
+    if (*outVisible && ids) {
+        CFRelease(ids);
+        return NULL;
+    }
+    return ids;
+}
+
+static bool copy_window_bounds(CGWindowID windowID, CGRect *outBounds) {
+    int64_t value = windowID;
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &value);
+    if (!number) {
+        return false;
+    }
+    CFArrayRef ids = CFArrayCreate(NULL, (const void **)&number, 1, &kCFTypeArrayCallBacks);
+    CFRelease(number);
+    if (!ids) {
+        return false;
+    }
+    CFArrayRef described = CGWindowListCreateDescriptionFromArray(ids);
+    CFRelease(ids);
+    if (!described) {
+        return false;
+    }
+    bool ok = false;
+    if (CFArrayGetCount(described) > 0) {
+        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(described, 0);
+        CFDictionaryRef boundsDict = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
+        ok = boundsDict && CGRectMakeWithDictionaryRepresentation(boundsDict, outBounds);
+    }
+    CFRelease(described);
+    return ok;
+}
+
+// Finds the active display whose UUID string matches displayID.
+static bool display_for_uuid_string(const char *displayID, CGDirectDisplayID *outDisplay) {
+    CGDirectDisplayID displays[32];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(32, displays, &count) != kCGErrorSuccess) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(displays[i]);
+        if (!uuid) {
+            continue;
+        }
+        CFStringRef uuidString = CFUUIDCreateString(NULL, uuid);
+        CFRelease(uuid);
+        if (!uuidString) {
+            continue;
+        }
+        char buffer[128];
+        bool match = CFStringGetCString(uuidString, buffer, sizeof(buffer), kCFStringEncodingUTF8)
+            && strcasecmp(buffer, displayID) == 0;
+        CFRelease(uuidString);
+        if (match) {
+            *outDisplay = displays[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+// Space gestures act on the display under the cursor. When the target Space
+// belongs to another display, move the cursor onto the target window (or the
+// middle of that display) first. Does nothing when Spaces span all displays.
+static void move_cursor_to_display_if_needed(const char *displayID, CGWindowID windowID) {
+    CGDirectDisplayID targetDisplay = 0;
+    if (!display_for_uuid_string(displayID, &targetDisplay)) {
+        return;
+    }
+
+    CGEventRef tempEvent = CGEventCreate(NULL);
+    if (!tempEvent) {
+        return;
+    }
+    CGPoint cursor = CGEventGetLocation(tempEvent);
+    CFRelease(tempEvent);
+
+    CGRect displayBounds = CGDisplayBounds(targetDisplay);
+    if (CGRectContainsPoint(displayBounds, cursor)) {
+        return;
+    }
+
+    CGPoint target = CGPointMake(CGRectGetMidX(displayBounds), CGRectGetMidY(displayBounds));
+    CGRect windowBounds;
+    if (copy_window_bounds(windowID, &windowBounds)) {
+        CGPoint windowCenter = CGPointMake(CGRectGetMidX(windowBounds), CGRectGetMidY(windowBounds));
+        if (CGRectContainsPoint(displayBounds, windowCenter)) {
+            target = windowCenter;
+        }
+    }
+
+    CGWarpMouseCursorPosition(target);
+    // Re-associate right away so the warp doesn't freeze the mouse for a moment.
+    CGAssociateMouseAndMouseCursorPosition(true);
+}
+
+// Switches to the Space of the first candidate window that sits on exactly one
+// known Space. Candidates are CFNumbers of CGWindowIDs, in priority order.
+static ISSAppSpaceResult switch_to_first_window_space(CGSConnectionID connection, CFArrayRef candidates) {
+    CFArrayRef displays = CGSCopyManagedDisplaySpaces(connection, NULL);
+    if (!displays) {
+        return ISSAppSpaceFailed;
+    }
+
+    ISSAppSpaceResult result = ISSAppSpaceNoWindow;
+    const CFIndex candidateCount = CFArrayGetCount(candidates);
+    for (CFIndex i = 0; i < candidateCount; i++) {
+        CFNumberRef windowNumber = (CFNumberRef)CFArrayGetValueAtIndex(candidates, i);
+        CFArrayRef single = CFArrayCreate(NULL, (const void **)&windowNumber, 1, &kCFTypeArrayCallBacks);
+        if (!single) {
+            continue;
+        }
+        CFArrayRef spaces = CGSCopySpacesForWindows(connection, 0x7, single);
+        CFRelease(single);
+        if (!spaces) {
+            continue;
+        }
+
+        // Minimized windows belong to no Space; sticky windows to several.
+        // Only a window on exactly one known Space is a clear target.
+        ISSSpaceInfo info;
+        unsigned int targetIndex = 0;
+        bool found = false;
+        if (CFArrayGetCount(spaces) == 1) {
+            CFNumberRef spaceNumber = (CFNumberRef)CFArrayGetValueAtIndex(spaces, 0);
+            uint64_t spaceID = 0;
+            if (spaceNumber && CFGetTypeID(spaceNumber) == CFNumberGetTypeID()
+                && CFNumberGetValue(spaceNumber, kCFNumberSInt64Type, &spaceID)) {
+                found = iss_find_space_in_display_list(displays, spaceID, &info, &targetIndex);
+            }
+        }
+        CFRelease(spaces);
+        if (!found) {
+            continue;
+        }
+
+        if (info.currentIndex == targetIndex) {
+            result = ISSAppSpaceAlreadyVisible;
+            break;
+        }
+
+        int64_t windowID = 0;
+        CFNumberGetValue(windowNumber, kCFNumberSInt64Type, &windowID);
+        move_cursor_to_display_if_needed(info.displayID, (CGWindowID)windowID);
+
+        result = switch_display_to_index(&info, targetIndex) ? ISSAppSpaceSwitched : ISSAppSpaceFailed;
+        break;
+    }
+
+    CFRelease(displays);
+    return result;
+}
+
+ISSAppSpaceResult iss_switch_to_app_space(pid_t pid) {
+    if (pid <= 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+        return ISSAppSpaceFailed;
+    }
+
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return ISSAppSpaceFailed;
+    }
+
+    bool visible = false;
+    CFArrayRef candidates = copy_candidate_windows(pid, &visible);
+    if (visible) {
+        return ISSAppSpaceAlreadyVisible;
+    }
+    if (!candidates) {
+        return ISSAppSpaceFailed;
+    }
+
+    ISSAppSpaceResult result = switch_to_first_window_space(connection, candidates);
+    CFRelease(candidates);
+    return result;
+}
+
+ISSAppSpaceResult iss_switch_to_window_space(uint32_t windowID) {
+    if (windowID == 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+        return ISSAppSpaceFailed;
+    }
+
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return ISSAppSpaceFailed;
+    }
+
+    CFMutableArrayRef candidates = CFArrayCreateMutable(NULL, 1, &kCFTypeArrayCallBacks);
+    if (!candidates) {
+        return ISSAppSpaceFailed;
+    }
+    append_window_id(candidates, (CGWindowID)windowID);
+    ISSAppSpaceResult result = switch_to_first_window_space(connection, candidates);
+    CFRelease(candidates);
+    return result;
+}
+
+unsigned int iss_window_space_count(uint32_t windowID) {
+    if (windowID == 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+        return 0;
+    }
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return 0;
+    }
+    int64_t value = windowID;
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &value);
+    if (!number) {
+        return 0;
+    }
+    CFArrayRef ids = CFArrayCreate(NULL, (const void **)&number, 1, &kCFTypeArrayCallBacks);
+    CFRelease(number);
+    if (!ids) {
+        return 0;
+    }
+    CFArrayRef spaces = CGSCopySpacesForWindows(connection, 0x7, ids);
+    CFRelease(ids);
+    if (!spaces) {
+        return 0;
+    }
+    unsigned int count = (unsigned int)CFArrayGetCount(spaces);
+    CFRelease(spaces);
+    return count;
+}
+
+uint32_t iss_window_id_for_ax_element(AXUIElementRef element) {
+    if (!element || &_AXUIElementGetWindow == NULL) {
+        return 0;
+    }
+    CGWindowID windowID = 0;
+    if (_AXUIElementGetWindow(element, &windowID) != kAXErrorSuccess) {
+        return 0;
+    }
+    return windowID;
 }
 
 void iss_set_swipe_override(bool enabled) {
@@ -850,6 +1339,37 @@ void iss_reset_predictions(void) {
     if (predictionsDict) {
         CFDictionaryRemoveAllValues(predictionsDict);
     }
+}
+
+static void set_native_command_tab_enabled(bool enabled) {
+    if (&CGSSetSymbolicHotKeyEnabled == NULL) {
+        return;
+    }
+    CGSSetSymbolicHotKeyEnabled(1, enabled);
+    CGSSetSymbolicHotKeyEnabled(2, enabled);
+    nativeCommandTabDisabled = !enabled;
+}
+
+void iss_set_window_switcher(bool enabled, ISSSwitcherModifier modifier,
+                             ISSWindowSwitcherCallback callback) {
+    windowSwitcherOpen = false;
+    windowSwitcherCallback = (enabled && callback) ? callback : NULL;
+    windowSwitcherModifier = modifier == ISSSwitcherModifierOption
+        ? kCGEventFlagMaskAlternate : kCGEventFlagMaskCommand;
+
+    // Using Cmd-Tab means taking it over from the macOS app switcher.
+    // The first call also repairs a Cmd-Tab left disabled by a crash.
+    static bool nativeStateSynced = false;
+    bool wantNativeOff = windowSwitcherCallback && modifier == ISSSwitcherModifierCommand;
+    if (!nativeStateSynced || wantNativeOff != nativeCommandTabDisabled) {
+        nativeStateSynced = true;
+        set_native_command_tab_enabled(!wantNativeOff);
+    }
+}
+
+void iss_set_app_switcher_commit_callback(ISSAppSwitcherCommitCallback callback) {
+    appSwitcherCommitCallback = callback;
+    appSwitcherActive = false;
 }
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {
