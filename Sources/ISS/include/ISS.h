@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <ApplicationServices/ApplicationServices.h>
 #include <sys/types.h>
 
 /** @brief Initialize resources
@@ -150,6 +151,19 @@ typedef void (*ISSAppSwitcherCommitCallback)(void);
  * @brief Registers the Cmd-Tab commit callback, or NULL to stop tracking.
  */
 void iss_set_app_switcher_commit_callback(ISSAppSwitcherCommitCallback callback);
+
+/**
+ * @brief Instantly switches to the Space holding a specific window.
+ * Used when a window switcher (e.g. a per-window Cmd-Tab replacement) focuses
+ * a window on another Space. Same display handling as iss_switch_to_app_space().
+ * @param windowID The CGWindowID of the window.
+ */
+ISSAppSpaceResult iss_switch_to_window_space(uint32_t windowID);
+
+/**
+ * @brief Returns the CGWindowID behind an Accessibility window element, or 0.
+ */
+uint32_t iss_window_id_for_ax_element(AXUIElementRef element);
 
 /**
  * @brief Returns true while instant-switch gestures posted by ISS are still settling.

@@ -60,6 +60,7 @@ extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connect
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
 // Mask 0x7 asks for every Space a window belongs to (current, others, all).
+extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWindowID) __attribute__((weak_import));
 extern CFArrayRef CGSCopySpacesForWindows(CGSConnectionID connection, int mask, CFArrayRef windowIDs) __attribute__((weak_import));
 
 static CFMachPortRef globalTap = NULL;
@@ -1112,28 +1113,11 @@ static void move_cursor_to_display_if_needed(const char *displayID, CGWindowID w
     CGAssociateMouseAndMouseCursorPosition(true);
 }
 
-ISSAppSpaceResult iss_switch_to_app_space(pid_t pid) {
-    if (pid <= 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
-        return ISSAppSpaceFailed;
-    }
-
-    CGSConnectionID connection = CGSMainConnectionID();
-    if (connection == 0) {
-        return ISSAppSpaceFailed;
-    }
-
-    bool visible = false;
-    CFArrayRef candidates = copy_candidate_windows(pid, &visible);
-    if (visible) {
-        return ISSAppSpaceAlreadyVisible;
-    }
-    if (!candidates) {
-        return ISSAppSpaceFailed;
-    }
-
+// Switches to the Space of the first candidate window that sits on exactly one
+// known Space. Candidates are CFNumbers of CGWindowIDs, in priority order.
+static ISSAppSpaceResult switch_to_first_window_space(CGSConnectionID connection, CFArrayRef candidates) {
     CFArrayRef displays = CGSCopyManagedDisplaySpaces(connection, NULL);
     if (!displays) {
-        CFRelease(candidates);
         return ISSAppSpaceFailed;
     }
 
@@ -1183,8 +1167,62 @@ ISSAppSpaceResult iss_switch_to_app_space(pid_t pid) {
     }
 
     CFRelease(displays);
+    return result;
+}
+
+ISSAppSpaceResult iss_switch_to_app_space(pid_t pid) {
+    if (pid <= 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+        return ISSAppSpaceFailed;
+    }
+
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return ISSAppSpaceFailed;
+    }
+
+    bool visible = false;
+    CFArrayRef candidates = copy_candidate_windows(pid, &visible);
+    if (visible) {
+        return ISSAppSpaceAlreadyVisible;
+    }
+    if (!candidates) {
+        return ISSAppSpaceFailed;
+    }
+
+    ISSAppSpaceResult result = switch_to_first_window_space(connection, candidates);
     CFRelease(candidates);
     return result;
+}
+
+ISSAppSpaceResult iss_switch_to_window_space(uint32_t windowID) {
+    if (windowID == 0 || !cgs_symbols_available() || &CGSCopySpacesForWindows == NULL) {
+        return ISSAppSpaceFailed;
+    }
+
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (connection == 0) {
+        return ISSAppSpaceFailed;
+    }
+
+    CFMutableArrayRef candidates = CFArrayCreateMutable(NULL, 1, &kCFTypeArrayCallBacks);
+    if (!candidates) {
+        return ISSAppSpaceFailed;
+    }
+    append_window_id(candidates, (CGWindowID)windowID);
+    ISSAppSpaceResult result = switch_to_first_window_space(connection, candidates);
+    CFRelease(candidates);
+    return result;
+}
+
+uint32_t iss_window_id_for_ax_element(AXUIElementRef element) {
+    if (!element || &_AXUIElementGetWindow == NULL) {
+        return 0;
+    }
+    CGWindowID windowID = 0;
+    if (_AXUIElementGetWindow(element, &windowID) != kAXErrorSuccess) {
+        return 0;
+    }
+    return windowID;
 }
 
 void iss_set_swipe_override(bool enabled) {

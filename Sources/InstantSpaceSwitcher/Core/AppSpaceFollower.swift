@@ -27,6 +27,11 @@ final class AppSpaceFollower {
   private var followUntil = Date.distantPast
   private var lastSpaceChange = Date.distantPast
 
+  /// A window focused in an app that wasn't frontmost yet (the switcher may
+  /// raise the window just before activating its app).
+  private var pendingWindow: (pid: pid_t, windowID: UInt32, time: Date)?
+  private let pendingWindowLifetime: TimeInterval = 0.5
+
   private init() {}
 
   var isEnabled: Bool {
@@ -47,6 +52,7 @@ final class AppSpaceFollower {
   func setEnabled(_ enabled: Bool) {
     let defaults = UserDefaults.standard
     defaults.set(enabled, forKey: Self.enabledDefaultsKey)
+    updateWindowObserver()
 
     if enabled {
       let current = Self.systemAutoSwitchEnabled
@@ -65,8 +71,20 @@ final class AppSpaceFollower {
 
   /// Re-applies the system preference on launch in case something reset it.
   func applyOnLaunch() {
+    FocusedWindowObserver.shared.onWindowFocused = { pid, windowID in
+      AppSpaceFollower.shared.handleWindowFocused(pid: pid, windowID: windowID)
+    }
+    updateWindowObserver()
     guard isEnabled, Self.systemAutoSwitchEnabled else { return }
     Self.writeSystemAutoSwitch(false)
+  }
+
+  private func updateWindowObserver() {
+    if isEnabled {
+      FocusedWindowObserver.shared.start()
+    } else {
+      FocusedWindowObserver.shared.stop()
+    }
   }
 
   private static func writeSystemAutoSwitch(_ enabled: Bool) {
@@ -100,16 +118,51 @@ final class AppSpaceFollower {
       NSLog("ISS follow: Cmd-Tab selection not readable, waiting for activation")
       return
     }
-    follow(app, via: "Cmd-Tab", started: started)
+    let pid = app.processIdentifier
+    follow(app, via: "Cmd-Tab", started: started) {
+      iss_switch_to_app_space(pid)
+    }
   }
 
   func handleActivation(of app: NSRunningApplication) {
     NSLog("ISS follow: activated %@ (enabled=%d)", app.localizedName ?? "?", isEnabled ? 1 : 0)
     guard isEnabled else { return }
-    follow(app, via: "activation", started: DispatchTime.now())
+    let pid = app.processIdentifier
+    if let pending = pendingWindow, pending.pid == pid,
+      Date().timeIntervalSince(pending.time) < pendingWindowLifetime
+    {
+      pendingWindow = nil
+      follow(app, via: "activation+window", started: DispatchTime.now()) {
+        iss_switch_to_window_space(pending.windowID)
+      }
+      return
+    }
+    follow(app, via: "activation", started: DispatchTime.now()) {
+      iss_switch_to_app_space(pid)
+    }
   }
 
-  private func follow(_ app: NSRunningApplication, via source: String, started: DispatchTime) {
+  /// A window gained focus or became main (per-window switchers such as
+  /// BetterCommandTab, or switching between windows of the same app).
+  func handleWindowFocused(pid: pid_t, windowID: UInt32) {
+    guard isEnabled else { return }
+    guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+    NSLog("ISS follow: window %u focused in %@", windowID, app.localizedName ?? "?")
+
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+      pendingWindow = (pid, windowID, Date())
+      return
+    }
+    pendingWindow = nil
+    follow(app, via: "window", started: DispatchTime.now()) {
+      iss_switch_to_window_space(windowID)
+    }
+  }
+
+  private func follow(
+    _ app: NSRunningApplication, via source: String, started: DispatchTime,
+    perform switchToSpace: () -> ISSAppSpaceResult
+  ) {
     let pid = app.processIdentifier
     guard pid != ProcessInfo.processInfo.processIdentifier else { return }
 
@@ -136,7 +189,7 @@ final class AppSpaceFollower {
       return
     }
 
-    let result = iss_switch_to_app_space(pid)
+    let result = switchToSpace()
     let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
     NSLog("ISS follow (%@): %@ -> result %d in %.1f ms",
           source, app.localizedName ?? "?", Int(result.rawValue), elapsedMs)
