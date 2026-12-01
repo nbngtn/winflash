@@ -48,6 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       iss_set_overlay_detection_enabled(true)
     }
 
+    AppSpaceFollower.shared.applyOnLaunch()
+
     iss_set_switch_callback { newSpaceIndex in
       DispatchQueue.main.async {
         OSDWindow.shared.show(message: "\(newSpaceIndex + 1)")
@@ -368,6 +370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) { [weak self] _ in
       Task { @MainActor [weak self] in
         guard let self else { return }
+        AppSpaceFollower.shared.noteSpaceChanged()
         self.refreshSpaceInfo()
         iss_reset_predictions()
         self.menuBarController.scheduleRefresh(after: 0.2)
@@ -388,8 +391,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       forName: NSWorkspace.didActivateApplicationNotification,
       object: nil,
       queue: .main
-    ) { [weak self] _ in
+    ) { [weak self] notification in
+      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
       Task { @MainActor [weak self] in
+        if let app {
+          AppSpaceFollower.shared.handleActivation(of: app)
+        }
         self?.menuBarController.scheduleRefresh(after: 0.1)
       }
     }

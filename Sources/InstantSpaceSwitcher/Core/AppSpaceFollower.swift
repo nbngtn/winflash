@@ -1,0 +1,147 @@
+import AppKit
+import ApplicationServices
+import ISS
+
+/// Instantly follows an activated app (Cmd-Tab, Dock, Spotlight, AltTab...) to the
+/// Space holding its window, instead of letting macOS play the sliding animation.
+///
+/// macOS's own "When switching to an application, switch to a Space with open
+/// windows for the application" behavior (`com.apple.dock workspaces-auto-swoosh`)
+/// must be off, otherwise the Dock starts its animated switch before we can act.
+@MainActor
+final class AppSpaceFollower {
+  static let shared = AppSpaceFollower()
+
+  static let enabledDefaultsKey = "followAppActivation"
+  private static let savedSwooshDefaultsKey = "followAppActivationSavedSwoosh"
+
+  private static let dockDomain = "com.apple.dock" as CFString
+  private static let swooshKey = "workspaces-auto-swoosh" as CFString
+
+  /// After a switch, activations caused by the switch itself are ignored for this long.
+  private let settleInterval: TimeInterval = 0.7
+  /// Activations this soon after a Space change come from that change, not from the user.
+  private let spaceChangeGrace: TimeInterval = 0.35
+
+  private var followTarget: pid_t?
+  private var followUntil = Date.distantPast
+  private var lastSpaceChange = Date.distantPast
+
+  private init() {}
+
+  var isEnabled: Bool {
+    UserDefaults.standard.bool(forKey: Self.enabledDefaultsKey)
+  }
+
+  // MARK: - macOS auto-switch preference
+
+  /// Whether macOS will itself switch Spaces when an app is activated.
+  static var systemAutoSwitchEnabled: Bool {
+    CFPreferencesAppSynchronize(dockDomain)
+    guard let value = CFPreferencesCopyAppValue(swooshKey, dockDomain) else { return true }
+    return (value as? Bool) ?? true
+  }
+
+  /// Turns the feature on or off, and with it macOS's own animated auto-switch.
+  /// The Dock is restarted only when the system preference actually changes.
+  func setEnabled(_ enabled: Bool) {
+    let defaults = UserDefaults.standard
+    defaults.set(enabled, forKey: Self.enabledDefaultsKey)
+
+    if enabled {
+      let current = Self.systemAutoSwitchEnabled
+      defaults.set(current, forKey: Self.savedSwooshDefaultsKey)
+      if current {
+        Self.writeSystemAutoSwitch(false)
+      }
+    } else {
+      let restore = defaults.object(forKey: Self.savedSwooshDefaultsKey) as? Bool ?? true
+      defaults.removeObject(forKey: Self.savedSwooshDefaultsKey)
+      if restore != Self.systemAutoSwitchEnabled {
+        Self.writeSystemAutoSwitch(restore)
+      }
+    }
+  }
+
+  /// Re-applies the system preference on launch in case something reset it.
+  func applyOnLaunch() {
+    guard isEnabled, Self.systemAutoSwitchEnabled else { return }
+    Self.writeSystemAutoSwitch(false)
+  }
+
+  private static func writeSystemAutoSwitch(_ enabled: Bool) {
+    CFPreferencesSetValue(
+      swooshKey, enabled ? kCFBooleanTrue : kCFBooleanFalse, dockDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+    CFPreferencesSynchronize(dockDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+
+    // The Dock reads this preference at startup only.
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
+    task.arguments = ["Dock"]
+    try? task.run()
+  }
+
+  // MARK: - Events
+
+  func noteSpaceChanged() {
+    lastSpaceChange = Date()
+  }
+
+  func handleActivation(of app: NSRunningApplication) {
+    guard isEnabled else { return }
+
+    let pid = app.processIdentifier
+    guard pid != ProcessInfo.processInfo.processIdentifier else { return }
+
+    let now = Date()
+
+    // Right after our own switch, macOS focuses whatever is on top of the new
+    // Space. Ignore that and hand focus back to the app the user picked.
+    if let target = followTarget, now < followUntil {
+      if pid != target {
+        refocus(target)
+      }
+      return
+    }
+    followTarget = nil
+
+    // Activations caused by a Space change (hotkey, swipe, Mission Control) are
+    // not requests to move, and the window list may still be stale.
+    if iss_is_switch_in_flight() || now.timeIntervalSince(lastSpaceChange) < spaceChangeGrace {
+      return
+    }
+    if iss_is_mission_control_active() || iss_is_expose_active() {
+      return
+    }
+
+    if iss_switch_to_app_space(pid) == ISSAppSpaceSwitched {
+      followTarget = pid
+      followUntil = now.addingTimeInterval(settleInterval)
+      // The Dock applies our gestures asynchronously; make sure the picked
+      // app ends up focused once the new Space is shown.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+        self?.refocusIfNeeded(pid)
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        self?.refocusIfNeeded(pid)
+      }
+    }
+  }
+
+  private func refocusIfNeeded(_ pid: pid_t) {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier != pid else { return }
+    refocus(pid)
+  }
+
+  private func refocus(_ pid: pid_t) {
+    let appElement = AXUIElementCreateApplication(pid)
+    AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+
+    var window: CFTypeRef?
+    if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &window)
+      == .success, let window, CFGetTypeID(window) == AXUIElementGetTypeID()
+    {
+      AXUIElementPerformAction(window as! AXUIElement, kAXRaiseAction as CFString)
+    }
+  }
+}
