@@ -84,6 +84,7 @@ final class AppSpaceFollower {
   // MARK: - Events
 
   func noteSpaceChanged() {
+    NSLog("ISS follow: space changed")
     lastSpaceChange = Date()
   }
 
@@ -92,6 +93,7 @@ final class AppSpaceFollower {
   /// from the Dock and switching right away removes the wait for the
   /// activation notification.
   func handleSwitcherCommit() {
+    NSLog("ISS follow: Cmd released in switcher (enabled=%d)", isEnabled ? 1 : 0)
     guard isEnabled else { return }
     let started = DispatchTime.now()
     guard let app = DockAppSwitcher.selectedApplication() else {
@@ -102,6 +104,7 @@ final class AppSpaceFollower {
   }
 
   func handleActivation(of app: NSRunningApplication) {
+    NSLog("ISS follow: activated %@ (enabled=%d)", app.localizedName ?? "?", isEnabled ? 1 : 0)
     guard isEnabled else { return }
     follow(app, via: "activation", started: DispatchTime.now())
   }
@@ -115,6 +118,7 @@ final class AppSpaceFollower {
     // Right after our own switch, macOS focuses whatever is on top of the new
     // Space. Ignore that and hand focus back to the app the user picked.
     if let target = followTarget, now < followUntil {
+      NSLog("ISS follow: settling after switch, skip %@", app.localizedName ?? "?")
       if pid != target {
         refocus(target)
       }
@@ -125,6 +129,7 @@ final class AppSpaceFollower {
     // Activations caused by a Space change (hotkey, swipe, Mission Control) are
     // not requests to move, and the window list may still be stale.
     if iss_is_switch_in_flight() || now.timeIntervalSince(lastSpaceChange) < spaceChangeGrace {
+      NSLog("ISS follow: skip %@, Space just changed", app.localizedName ?? "?")
       return
     }
     if iss_is_mission_control_active() || iss_is_expose_active() {
